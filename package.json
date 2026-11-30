@@ -1,6 +1,6 @@
 {
   "name": "cicd-demo-s2",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Mini API Node.js/Express pour la séance 2 du module CI/CD",
   "main": "src/server.js",
   "scripts": {

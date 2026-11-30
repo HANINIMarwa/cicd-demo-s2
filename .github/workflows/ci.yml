@@ -51,12 +51,15 @@ jobs:
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version=$(node -p 'require("./package.json").version')
           printf '%s' "$GHCR_TOKEN" |
             docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker tag cicd-demo-s2:ci "$image"
-          docker push "$image"
-          printf 'Image publiée : %s\n' "$image"
+          for tag in "$GITHUB_SHA" "$version" latest; do
+            docker tag cicd-demo-s2:ci "$image:$tag"
+            docker push "$image:$tag"
+            printf 'Image publiée : %s\n' "$image:$tag"
+          done
 
       - name: Nettoyer le conteneur de test
         if: always()
