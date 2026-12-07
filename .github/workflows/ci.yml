@@ -1,4 +1,4 @@
-name: CI
+name: CI - Vérifier et publier
 on:
   pull_request:
     branches: [main]
@@ -6,10 +6,17 @@ on:
     branches: [main]
 permissions:
   contents: read
-  packages: write
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && 'cicd-main' || github.run_id }}
+  cancel-in-progress: false
 jobs:
   verifier:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -19,48 +26,55 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
-      - name: Construire l'image Docker
-        run: docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t cicd-demo-s2:ci .
+      - run: docker build -t cicd-demo-s2:ci .
       - run: docker run -d --name cicd-demo-s2-ci -p 127.0.0.1:3000:3000 cicd-demo-s2:ci
-      - name: Attendre que l'API soit prête
-        shell: bash
+      - name: Vérifier la santé
         run: |
           for i in {1..15}; do
-            if response=$(curl -fsS --max-time 2 \
-              http://127.0.0.1:3000/api/health) &&
-              grep -Fq '"status":"OK"' <<< "$response"; then
-              printf '%s\n' "$response"
+            if curl -fsS --max-time 2 http://127.0.0.1:3000/api/health | grep -Fq '"status":"OK"'; then
               exit 0
             fi
             sleep 1
           done
           docker logs cicd-demo-s2-ci
           exit 1
-
       - name: Vérifier le calcul TTC
-        shell: bash
         run: |
-          curl -fsS --max-time 5 \
-            'http://127.0.0.1:3000/api/calcul/ttc?prix=100&tva=20' |
-            node -e 'const r = JSON.parse(require("node:fs").readFileSync(0, "utf8")); console.log(r);
-              if (r.prixTTC !== 120) process.exit(1)'
-
-      - name: Publier l'image testée dans GHCR
-        if: github.event_name == 'push'
-        shell: bash
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          version=$(node -p 'require("./package.json").version')
-          printf '%s' "$GHCR_TOKEN" |
-            docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for tag in "$GITHUB_SHA" "$version" latest; do
-            docker tag cicd-demo-s2:ci "$image:$tag"
-            docker push "$image:$tag"
-            printf 'Image publiée : %s\n' "$image:$tag"
-          done
-
-      - name: Nettoyer le conteneur de test
+          set -o pipefail
+          curl -fsS 'http://127.0.0.1:3000/api/calcul/ttc?prix=100&tva=20' | grep -F '"prixTTC":120'
+      - name: Nettoyer
         if: always()
         run: docker rm -f cicd-demo-s2-ci || true
+
+      - name: Préparer le nom de l’image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf 'IMAGE_NAME=%s\n' "$IMAGE_NAME" >> "$GITHUB_ENV"
+
+      - name: Se connecter à GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tagger l’image validée
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker tag cicd-demo-s2:ci "$IMAGE_NAME:$GITHUB_SHA"
+          docker tag cicd-demo-s2:ci "$IMAGE_NAME:latest"
+          docker image ls "$IMAGE_NAME"
+
+      - name: Publier les deux tags
+        id: publish
+        shell: bash
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker push "$IMAGE_NAME:$GITHUB_SHA" | tee push.log
+          digest=$(awk '$2 == "digest:" {print $3}' push.log)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker push "$IMAGE_NAME:latest"
+          printf 'image=%s@%s\n' "$IMAGE_NAME" "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Image validée : `%s@%s`\n' "$IMAGE_NAME" "$digest" >> "$GITHUB_STEP_SUMMARY"
